@@ -1,6 +1,15 @@
 """
 DeepGuard — AI Engine (FastAPI)
-Handles fraud detection using Isolation Forest + Autoencoder + SHAP
+Handles fraud detection using Isolation Forest + Autoencoder + XGBoost
+(+ optional GNN) with SHAP explanations.
+
+Model artifacts are loaded from (paths resolved relative to THIS file, not the
+current working directory — see resolve_model_dir() / resolve_gnn_dir()):
+
+    saved_models/deepguard_improved_models/   IF + AE + XGBoost + scaler + metadata
+    saved_models/GNN/saved_models/            GNN weights + scalers + metadata
+
+Override with MODEL_PATH / GNN_MODEL_PATH in ai-engine/.env if you move them.
 """
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -15,10 +24,88 @@ import os
 import time
 import logging
 from datetime import datetime
+from pathlib import Path
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s — %(levelname)s — %(message)s')
 logger = logging.getLogger("deepguard-ai")
+
+# ─────────────────────────────────────────────
+# Model artifact locations
+# ─────────────────────────────────────────────
+# Everything is resolved relative to this file (ai-engine/), NOT the current
+# working directory, so `uvicorn main:app` works no matter where it's launched
+# from. ai-engine/.env is read here because uvicorn does not load it by itself.
+BASE_DIR = Path(__file__).resolve().parent
+SAVED_MODELS_ROOT = BASE_DIR / "saved_models"
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / ".env")
+except ImportError:  # python-dotenv is in requirements.txt, but never let it be fatal
+    pass
+
+
+def _abs_path(p: str) -> Path:
+    path = Path(p).expanduser()
+    return path if path.is_absolute() else (BASE_DIR / path).resolve()
+
+
+def resolve_model_dir() -> Path:
+    """
+    Folder holding isolation_forest.pkl, autoencoder.keras/.h5, xgboost_model.json,
+    scaler.pkl, feature_cols.pkl and model_metadata.json.
+
+    Search order (first folder that contains model_metadata.json wins):
+      1. $MODEL_PATH, then $MODEL_PATH/deepguard_improved_models
+         (so an old .env with MODEL_PATH=./saved_models keeps working)
+      2. saved_models/deepguard_improved_models      <- current default layout
+      3. saved_models                                <- legacy flat layout
+    If nothing matches, the first candidate is returned and load_models() falls
+    back to DEMO mode with a log line saying exactly where it looked.
+    """
+    candidates = []
+    env = os.getenv("MODEL_PATH")
+    if env:
+        base = _abs_path(env)
+        candidates += [base, base / "deepguard_improved_models"]
+    candidates += [SAVED_MODELS_ROOT / "deepguard_improved_models", SAVED_MODELS_ROOT]
+    for c in candidates:
+        if (c / "model_metadata.json").is_file():
+            if env and c != candidates[0] and c not in candidates[:2]:
+                logger.warning(f"⚠️  MODEL_PATH={env} has no model_metadata.json — "
+                               f"ignoring it and using {c}")
+            return c
+    return candidates[0]
+
+
+def resolve_gnn_dir(model_dir: Path) -> Path:
+    """
+    Folder holding gnn_model.pt, gnn_metadata.json and the four gnn_*.npy scalers.
+
+    Search order (first folder that contains gnn_model.pt wins):
+      1. $GNN_MODEL_PATH (also tries its /saved_models subfolder)
+      2. saved_models/GNN/saved_models               <- current default layout
+      3. saved_models/deepguard_gnn_saved_model      <- legacy layout
+      4. <model_dir>/deepguard_gnn_saved_model       <- legacy layout, nested
+    """
+    candidates = []
+    env = os.getenv("GNN_MODEL_PATH")
+    if env:
+        base = _abs_path(env)
+        candidates += [base, base / "saved_models"]
+    candidates += [
+        SAVED_MODELS_ROOT / "GNN" / "saved_models",
+        SAVED_MODELS_ROOT / "deepguard_gnn_saved_model",
+        model_dir / "deepguard_gnn_saved_model",
+    ]
+    for c in candidates:
+        if (c / "gnn_model.pt").is_file():
+            if env and c not in candidates[:2]:
+                logger.warning(f"⚠️  GNN_MODEL_PATH={env} has no gnn_model.pt — "
+                               f"ignoring it and using {c}")
+            return c
+    return candidates[0]
 
 # ─────────────────────────────────────────────
 # Optional: Graph Neural Network (GNN) scoring
@@ -50,7 +137,7 @@ if TORCH_AVAILABLE:
         """
         GINE-based multi-layer GNN with residual connections and an edge
         classifier head. This reconstruction was verified against the ACTUAL
-        saved weights (saved_models/deepguard_gnn_saved_model/gnn_model.pt)
+        saved weights (saved_models/GNN/saved_models/gnn_model.pt)
         via a strict state_dict load at startup — see ModelRegistry.load_models()
         — not just against the training notebook, which had drifted from what
         actually produced that checkpoint (different feature engineering,
@@ -116,7 +203,10 @@ class ModelRegistry:
         if self._models_loaded:
             return
 
-        MODEL_PATH = os.getenv("MODEL_PATH", "./saved_models")
+        MODEL_PATH = str(resolve_model_dir())
+        self.model_dir = MODEL_PATH
+        self.gnn_dir = None
+        self.autoencoder = None
         logger.info(f"Loading models from: {MODEL_PATH}")
 
         try:
@@ -125,14 +215,31 @@ class ModelRegistry:
             self.isolation_forest = joblib.load(if_path)
             logger.info("✅ Isolation Forest loaded")
 
-            # Load Autoencoder — prefer the native .keras format, fall back to .h5
-            # (the training notebook now saves both, but only .keras is "current")
-            import tensorflow as tf
-            ae_keras_path = os.path.join(MODEL_PATH, "autoencoder.keras")
-            ae_h5_path = os.path.join(MODEL_PATH, "autoencoder.h5")
-            ae_path = ae_keras_path if os.path.exists(ae_keras_path) else ae_h5_path
-            self.autoencoder = tf.keras.models.load_model(ae_path)
-            logger.info(f"✅ Autoencoder loaded from {ae_path}")
+            # Load Autoencoder — prefer the native .keras format, fall back to .h5.
+            # NON-FATAL: the retrained autoencoder carries 0% ensemble weight
+            # (ROC-AUC 0.45 on the test split), so if TensorFlow/Keras is missing or
+            # its version can't read the file (a .keras saved by Keras 3.13 will NOT
+            # load on the old Keras bundled with tensorflow==2.16.1), the engine
+            # keeps running without it instead of crashing at startup.
+            self.autoencoder = None
+            try:
+                import tensorflow as tf
+                for ae_name in ("autoencoder.keras", "autoencoder.h5"):
+                    ae_path = os.path.join(MODEL_PATH, ae_name)
+                    if not os.path.exists(ae_path):
+                        continue
+                    try:
+                        self.autoencoder = tf.keras.models.load_model(ae_path)
+                        logger.info(f"✅ Autoencoder loaded from {ae_path}")
+                        break
+                    except Exception as e:
+                        logger.warning(f"⚠️  Could not load {ae_name}: {type(e).__name__}: {str(e)[:200]}")
+                if self.autoencoder is None:
+                    logger.warning("⚠️  Autoencoder unavailable — continuing without it "
+                                   "(see requirements.txt: tensorflow/keras versions must match "
+                                   "the Keras version that saved the file)")
+            except Exception as e:
+                logger.warning(f"⚠️  TensorFlow unavailable ({e}) — continuing without the autoencoder")
 
             # Load XGBoost (supervised model — this now carries most of the
             # detection performance; IF + AE remain for explainability and as
@@ -166,7 +273,7 @@ class ModelRegistry:
             self.ensemble_threshold = self.metadata.get("ensemble_threshold", 0.5)
             self.ensemble_weights = self.metadata.get(
                 "ensemble_weights",
-                {"xgboost": 0.85, "autoencoder": 0.15, "isolation_forest": 0.0},
+                {"xgboost": 0.85, "autoencoder": 0.0, "isolation_forest": 0.15},
             )
             if_range = self.metadata.get("if_decision_function_range", {"min": -0.5, "max": 0.5})
             self.if_score_min = if_range["min"]
@@ -176,11 +283,13 @@ class ModelRegistry:
 
             # ── Optional: GNN (see class MultiGNN above for why strict=True matters) ──
             self.gnn_available = False
-            gnn_path = os.path.join(MODEL_PATH, "deepguard_gnn_saved_model")
+            gnn_path = str(resolve_gnn_dir(Path(MODEL_PATH)))
+            self.gnn_dir = gnn_path
             if not TORCH_AVAILABLE:
                 logger.info("ℹ️  GNN scoring disabled (torch/torch_geometric not installed)")
-            elif not os.path.isdir(gnn_path):
-                logger.info(f"ℹ️  GNN scoring disabled (no model at {gnn_path})")
+            elif not os.path.isfile(os.path.join(gnn_path, "gnn_model.pt")):
+                logger.info(f"ℹ️  GNN scoring disabled (no gnn_model.pt in {gnn_path} — "
+                            f"set GNN_MODEL_PATH in ai-engine/.env if it lives elsewhere)")
             else:
                 try:
                     with open(os.path.join(gnn_path, "gnn_metadata.json")) as f:
@@ -231,6 +340,7 @@ class ModelRegistry:
 
         except FileNotFoundError as e:
             logger.warning(f"⚠️  Model files not found: {e}")
+            logger.warning(f"⚠️  Looked in: {MODEL_PATH}  (set MODEL_PATH in ai-engine/.env to change)")
             logger.warning("⚠️  Running in DEMO mode with random predictions")
             self.isolation_forest = None
             self.autoencoder = None
@@ -246,7 +356,7 @@ class ModelRegistry:
             ]
             self.ae_threshold = 0.05
             self.ensemble_threshold = 0.5
-            self.ensemble_weights = {"xgboost": 0.85, "autoencoder": 0.15, "isolation_forest": 0.0}
+            self.ensemble_weights = {"xgboost": 0.85, "autoencoder": 0.0, "isolation_forest": 0.15}
             self.if_score_min, self.if_score_max = -0.5, 0.5
             self.gnn_available = False
             self.metadata = {
@@ -631,10 +741,13 @@ def analyze_transactions(transactions: List[Transaction], use_gnn: bool = False)
         if_lo, if_hi = registry.if_score_min, registry.if_score_max
         if_normalized = np.clip(1 - (if_raw_scores - if_lo) / (if_hi - if_lo + 1e-9), 0, 1)
 
-        # ── Autoencoder ──
-        X_pred = registry.autoencoder.predict(X_scaled, verbose=0)
-        ae_mse = np.mean(np.power(X_scaled - X_pred, 2), axis=1)
-        ae_normalized = np.clip(ae_mse / (registry.ae_threshold * 3), 0, 1)
+        # ── Autoencoder (optional — see ModelRegistry.load_models) ──
+        if registry.autoencoder is not None:
+            X_pred = registry.autoencoder.predict(X_scaled, verbose=0)
+            ae_mse = np.mean(np.power(X_scaled - X_pred, 2), axis=1)
+            ae_normalized = np.clip(ae_mse / (registry.ae_threshold * 3), 0, 1)
+        else:
+            ae_normalized = np.zeros(len(transactions))
 
         # ── XGBoost (supervised — primary driver of the risk score) ──
         if registry.xgboost_model is not None:
@@ -658,12 +771,14 @@ def analyze_transactions(transactions: List[Transaction], use_gnn: bool = False)
     # =False, or it's unavailable), dividing only by the weights that DID
     # run keeps the score on the same 0-1 scale instead of silently
     # compressing every score toward zero by the missing GNN share.
-    w = registry.ensemble_weights
-    used_weight = w.get("xgboost", 0.85) + w.get("autoencoder", 0.15) + w.get("isolation_forest", 0.0)
+    w = dict(registry.ensemble_weights)
+    if not registry.is_demo_mode() and registry.autoencoder is None:
+        w["autoencoder"] = 0.0   # not loaded -> don't let its share drag scores toward zero
+    used_weight = w.get("xgboost", 0.85) + w.get("autoencoder", 0.0) + w.get("isolation_forest", 0.15)
     ensemble_scores = (
         w.get("xgboost", 0.85) * xgb_normalized
-        + w.get("autoencoder", 0.15) * ae_normalized
-        + w.get("isolation_forest", 0.0) * if_normalized
+        + w.get("autoencoder", 0.0) * ae_normalized
+        + w.get("isolation_forest", 0.15) * if_normalized
     )
     if gnn_scores is not None and w.get("gnn", 0.0) > 0:
         ensemble_scores = ensemble_scores + w.get("gnn", 0.0) * gnn_scores
@@ -742,7 +857,8 @@ async def health():
         "status": "healthy",
         "models": {
             "isolation_forest": not registry.is_demo_mode(),
-            "autoencoder": not registry.is_demo_mode(),
+            "autoencoder": getattr(registry, "autoencoder", None) is not None,
+            "xgboost": getattr(registry, "xgboost_model", None) is not None,
             "scaler": not registry.is_demo_mode(),
             "gnn": registry.is_gnn_available()
         },
@@ -816,6 +932,9 @@ async def model_info():
         "features": registry.feature_cols,
         "n_features": len(registry.feature_cols),
         "metadata": registry.metadata,
+        "autoencoder_available": getattr(registry, "autoencoder", None) is not None,
+        "model_dir": getattr(registry, "model_dir", None),
+        "gnn_dir": getattr(registry, "gnn_dir", None),
         "gnn_available": registry.is_gnn_available()
     }
     if registry.is_gnn_available():
@@ -959,8 +1078,7 @@ async def update_model_config(update: ModelConfigUpdate):
 
     # Persist so the new config survives a restart
     try:
-        MODEL_PATH = os.getenv("MODEL_PATH", "./saved_models")
-        meta_path = os.path.join(MODEL_PATH, "model_metadata.json")
+        meta_path = os.path.join(registry.model_dir, "model_metadata.json")
         with open(meta_path, "w") as f:
             json.dump(registry.metadata, f, indent=2)
     except Exception as e:

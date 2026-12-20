@@ -52,7 +52,7 @@ const MODEL_DISPLAY = {
 /**
  * model_metadata.json stores performance as FLAT scalar keys, e.g.
  *   { isolation_forest_roc_auc: 0.712, isolation_forest_avg_prec: 0.002,
- *     autoencoder_roc_auc: 0.535, ..., xgboost_roc_auc: 0.984, ...,
+ *     autoencoder_roc_auc: 0.451, ..., xgboost_roc_auc: 0.984, ...,
  *     ensemble_roc_auc: 0.930, ensemble_avg_prec: 0.401, ensemble_f1: 0.4558 }
  * — NOT nested per-model objects. This groups those flat keys back into one
  * row per model so they can be charted and read as a table.
@@ -246,14 +246,14 @@ const MOCK_PERFORMANCE = {
   gnnAvailable: false,
   modelPerformance: {
     isolation_forest_roc_auc: 0.712, isolation_forest_avg_prec: 0.002,
-    autoencoder_roc_auc: 0.535, autoencoder_avg_prec: 0.001,
+    autoencoder_roc_auc: 0.451, autoencoder_avg_prec: 0.001,
     xgboost_roc_auc: 0.984, xgboost_avg_prec: 0.440,
     ensemble_roc_auc: 0.930, ensemble_avg_prec: 0.401, ensemble_f1: 0.4558
   },
-  shapFeatureImportance: {
-    amount_paid_log: 0.312, sender_total_amount: 0.221, same_currency: 0.158,
-    receiver_txn_count: 0.121, payment_format_enc: 0.098, hour: 0.061,
-    same_bank: 0.019, day_of_week: 0.010
+  shapFeatureImportance: {   // top features from the retrained model's model_metadata.json
+    'Payment Format_enc': 2.750, 'Amount Received': 1.461, Sender_Unique_Receivers: 1.367,
+    'Amount Paid': 1.357, Log_Amount_Recv: 1.233, Log_Amount_Paid: 1.084,
+    Sender_TX_Count: 1.026, Receiver_TX_Count: 0.699
   },
   systemStats: {
     totalJobsRun: 2, totalTransactionsProcessed: 125430,

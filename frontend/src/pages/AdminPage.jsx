@@ -561,7 +561,7 @@ function ModelsTab() {
       {config?.model_performance && (
         <div className="card">
           <h3 className="text-sm font-semibold text-white mb-3">Model Performance (from training)</h3>
-          <p className="text-xs text-slate-500">See saved_models/model_metadata.json for full evaluation metrics.</p>
+          <p className="text-xs text-slate-500">See ai-engine/saved_models/deepguard_improved_models/model_metadata.json (and deepguard_metrics/) for full evaluation metrics.</p>
         </div>
       )}
     </div>

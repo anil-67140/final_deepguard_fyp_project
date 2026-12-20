@@ -114,24 +114,41 @@ OPENAI_API_KEY=sk-your-key-here
    ensemble. Mounts your Google Drive and checkpoints expensive steps (Autoencoder training,
    the 40-trial hyperparameter search) so a Colab disconnect doesn't cost you a full re-run.
    Takes 20–30 minutes end to end the first time; seconds on a resumed session.
-6. At the end, `deepguard_improved_models.zip` downloads automatically
-7. _(Optional)_ Run **Notebook 3** (`03_GNN_Model.ipynb`) for a graph-neural-network model
-   trained on the same data. This one is **not yet wired into the live AI engine** — see
-   "Known Limitations" in the root `README.md`. Treat it as a research/comparison result for
-   your report, not something the running app currently uses.
-8. Extract `deepguard_improved_models.zip` and copy its contents into `ai-engine/saved_models/`
+6. At the end, `deepguard_improved_models.zip` (models) and `deepguard_metrics.zip` (evaluation
+   reports/plots) download automatically
+7. _(Optional)_ Run **Notebook 3** (`03_GNN_Model.ipynb`) for the graph-neural-network model. It is
+   wired into the AI engine as an **optional** fourth model (needs PyTorch — see Step 6) and downloads
+   `deepguard_gnn_model.zip` + `deepguard_gnn_metrics.zip`
+8. Extract the zips into `ai-engine/saved_models/` like this:
 
 ```
 ai-engine/saved_models/
-├── isolation_forest.pkl
-├── autoencoder.keras   (autoencoder.h5 also included as a fallback)
-├── xgboost_model.json
-├── scaler.pkl
-├── feature_cols.pkl
-└── model_metadata.json
+├── deepguard_improved_models/        ← deepguard_improved_models.zip   (LOADED by the engine)
+│   ├── isolation_forest.pkl
+│   ├── autoencoder.keras             (autoencoder.h5 is a fallback copy)
+│   ├── xgboost_model.json
+│   ├── scaler.pkl
+│   ├── feature_cols.pkl
+│   ├── model_metadata.json
+│   └── meta_ensemble.pkl, *.png, shap_importance.json   (not loaded — plots for your report)
+├── deepguard_metrics/                ← deepguard_metrics.zip           (reports only — not loaded)
+└── GNN/
+    ├── saved_models/                 ← deepguard_gnn_model.zip         (LOADED, optional)
+    │   ├── gnn_model.pt, gnn_metadata.json
+    │   └── gnn_edge_num_{mean,std}.npy, gnn_node_feat_{mean,std}.npy
+    └── metrics/                      ← deepguard_gnn_metrics.zip       (reports only — not loaded)
 ```
 
-> **Note:** If you skip this step, the AI engine runs in **DEMO MODE** — it still works but uses random predictions. Perfect for testing the UI! (The repo already ships with trained models in `ai-engine/saved_models/`, so this step is only needed if you want to retrain.)
+9. Confirm the engine can see them:
+
+```bash
+cd ai-engine
+python verify_models.py     # ✅ lines for every model; "Real models are active."
+```
+
+> **Note:** If the models aren't found, the AI engine runs in **DEMO MODE** — it still works but uses
+> random predictions (`/health` shows `"demo_mode": true`). The repo already ships with trained models in the
+> folders above, so this whole step is only needed if you want to retrain.
 
 ---
 
@@ -140,7 +157,9 @@ ai-engine/saved_models/
 #### `ai-engine/.env`
 
 ```env
-MODEL_PATH=./saved_models
+# Optional — these are the defaults. Relative paths are resolved from the ai-engine/ folder.
+MODEL_PATH=./saved_models/deepguard_improved_models
+GNN_MODEL_PATH=./saved_models/GNN/saved_models
 PORT=8000
 ```
 
@@ -203,6 +222,9 @@ cd deepguard/ai-engine
 python3 -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
+# optional — enables the GNN (CPU is fine):
+# pip install torch==2.2.2 torch_geometric==2.5.3
+python verify_models.py         # sanity-check that the real models loaded
 uvicorn main:app --reload --port 8000
 ```
 
@@ -258,6 +280,9 @@ npm run dev
 | MongoDB connection error | Make sure MongoDB is running: `mongod --dbpath /data/db`                |
 | Supabase auth error      | Check SUPABASE_URL and keys in `.env` files                             |
 | AI Engine 503            | Start `uvicorn main:app --reload` in `ai-engine/`                       |
+| `"demo_mode": true`      | Models not found — run `python verify_models.py`; files must be in `ai-engine/saved_models/deepguard_improved_models/` |
+| Autoencoder not loading (`quantization_config` / `Unrecognized keyword`) | Keras too old for the saved file — `pip install -r requirements.txt` (pins `keras==3.13.2`). The engine still runs without the autoencoder |
+| GNN shows "Not loaded"   | `pip install torch==2.2.2 torch_geometric==2.5.3`, restart, check the startup log |
 | CORS error               | Make sure FRONTEND_URL in backend `.env` matches port 5173              |
 | Port in use              | Change PORT in `.env` files                                             |
 | Puppeteer error on PDF   | `npm install puppeteer` or use `PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=false` |
@@ -272,8 +297,8 @@ React Frontend (5173)
 Node.js Backend (4000)
     ↕ REST API          ↕ MongoDB ($graphLookup)
 Python FastAPI (8000)
-    ↕ joblib/keras
-Trained Models (pkl/keras files)
+    ↕ joblib / xgboost / keras / torch
+Trained Models (ai-engine/saved_models/…)
 ```
 
 ---

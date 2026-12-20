@@ -1,6 +1,6 @@
 #!/bin/bash
 # DeepGuard AI Engine — Startup Script
-# Run this after placing model files in saved_models/
+# Models are expected in saved_models/deepguard_improved_models/ (+ saved_models/GNN/saved_models/ for the optional GNN)
 
 echo "🛡️  DeepGuard AI Engine"
 echo "================================"
@@ -20,17 +20,19 @@ source venv/bin/activate
 echo "📦 Installing dependencies..."
 pip install -r requirements.txt -q
 
-# Check saved_models
-if [ ! -f "saved_models/model_metadata.json" ]; then
+# Check model artifacts (default location — override with MODEL_PATH in .env)
+MODEL_DIR="saved_models/deepguard_improved_models"
+if [ ! -f "$MODEL_DIR/model_metadata.json" ] && [ ! -f "saved_models/model_metadata.json" ]; then
     echo ""
-    echo "⚠️  WARNING: saved_models/ not found or incomplete."
+    echo "⚠️  WARNING: trained models not found in ai-engine/$MODEL_DIR/"
     echo "   The AI engine will run in DEMO MODE with random predictions."
     echo "   To use real models:"
-    echo "   1. Run the Colab notebooks (notebooks/)"
-    echo "   2. Download deepguard_models.zip from Colab"
-    echo "   3. Extract into ai-engine/saved_models/"
+    echo "   1. Run notebooks/02_Model_Training_and_Evaluation.ipynb in Colab"
+    echo "   2. Extract deepguard_improved_models.zip into ai-engine/$MODEL_DIR/"
+    echo "   3. (Optional GNN) extract deepguard_gnn_model.zip into ai-engine/saved_models/GNN/saved_models/"
+    echo "   4. Check it worked:  python verify_models.py"
     echo ""
-    mkdir -p saved_models
+    mkdir -p "$MODEL_DIR"
 fi
 
 # Copy .env if not exists
